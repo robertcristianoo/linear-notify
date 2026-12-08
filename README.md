@@ -4,6 +4,8 @@ Avisa no **Windows** (toast com som, que fica na tela até você dispensar) quan
 
 > English: a tiny dependency-free Python script that polls Linear's GraphQL API for unread notifications (inbox + review requests) and raises a Windows toast with sound from WSL2. It only runs on business days, outside Brazilian national holidays, within a time window (default 09:00–17:30 America/Sao_Paulo), and has an on/off switch with an optional "resume on date".
 
+Inclui um **ícone na bandeja do sistema** (ao lado do relógio) para ativar/desativar com o botão direito, sem digitar comando.
+
 Custo zero de IA/tokens: é um script comum, sem LLM e sem dependências além do Python 3.9+.
 
 ## Como funciona
@@ -17,6 +19,7 @@ Agendador de Tarefas do Windows (a cada 5 min)
                                                           └─ powershell.exe ─► toast.ps1 ─► toast + som
 ```
 
+- O ícone da bandeja (`windows/tray.ps1`) sobe no logon do Windows e apenas chama `linear-notify on/off/status --json` por `wsl.exe`; o estado continua em um só lugar (`state.json`).
 - Inbox e reviews usam a mesma consulta (`notifications`). Pedido de review chega como `pullRequestReviewRequested`.
 - Clicar em **Abrir** no toast leva direto à issue/review no navegador padrão.
 - Mais de 3 novidades de uma vez viram um único toast de resumo.
@@ -52,24 +55,42 @@ linear-notify test
 # 4. Ver o que ele avisaria agora, sem notificar nem gravar nada
 linear-notify run --force --dry
 
-# 5. Registrar a tarefa agendada no Windows
+# 5. Registrar no Windows: tarefa agendada + ícone da bandeja
 linear-notify install
 linear-notify status
 ```
 
+O `install` também sobe o ícone da bandeja. Use `linear-notify install --no-tray` se não quiser o ícone.
+
 Na primeira execução (e sempre que reativar) ele **não** dispara tudo que já estava não lido: marca como visto e manda um único toast com o resumo das pendências.
+
+## Ícone na bandeja
+
+Depois do `install` aparece um círculo com um **L** ao lado do relógio:
+
+| Cor | Significado |
+|---|---|
+| verde | ativo |
+| cinza | desativado (o tooltip mostra quando volta, se houver data) |
+| âmbar | ativo, mas com erro na última checagem (ou sem resposta do WSL) |
+
+Clique (esquerdo ou direito) para abrir o menu: **Ativo** (liga/desliga), **Desativar até…** (calendário; volta sozinho no dia escolhido), **Abrir Inbox no Linear**, **Enviar toast de teste** e **Sair**. O ícone atualiza o estado a cada 30 s.
+
+> No Windows 11, ícones novos ficam escondidos no "^" da bandeja. Arraste o ícone para a área visível uma vez (igual a qualquer app de bandeja).
+
+Ele sobe sozinho a cada logon (tarefa `LinearNotifyTray`). **Sair** fecha o ícone até o próximo logon; para reabrir agora, rode `linear-notify install`. Isso não afeta os avisos: quem notifica é a tarefa `LinearNotify`, não o ícone.
 
 ## Uso
 
 | Comando | Efeito |
 |---|---|
-| `linear-notify status` | estado, janela, última checagem, último erro, tarefa no Windows |
+| `linear-notify status` | estado, janela, última checagem, último erro, tarefas no Windows (`--json` para máquina) |
 | `linear-notify off` | desativa até `on` |
 | `linear-notify off --until 2026-12-20` | desativa e volta sozinho nesse dia (férias, atestado) |
 | `linear-notify on` | reativa |
 | `linear-notify test` | toast de teste |
 | `linear-notify run [--force] [--dry]` | uma checagem (é o que o agendador chama) |
-| `linear-notify install` / `uninstall` | registra / remove a tarefa `LinearNotify` |
+| `linear-notify install [--no-tray]` / `uninstall` | registra / remove a tarefa `LinearNotify` e o ícone da bandeja |
 
 A tarefa continua registrada quando está `off`; a cada execução o script lê o estado e sai na hora. Não precisa mexer no Agendador do Windows.
 
@@ -93,7 +114,8 @@ O intervalo de 5 min e o fuso estão como constantes no topo de `linear-notify` 
 | API key | `~/.config/linear-notify/env` (`600`, fora do git) |
 | Estado (ligado/desligado, IDs vistos, erros) | `~/.config/linear-notify/state.json` |
 | `toast.ps1` e `run.vbs` gerados | `%LOCALAPPDATA%\linear-notify\` |
-| Tarefa agendada | `LinearNotify` no Agendador de Tarefas |
+| `tray.ps1`, `tray.vbs`, `tray.log` | `%LOCALAPPDATA%\linear-notify\` (o log só registra erros do ícone) |
+| Tarefas agendadas | `LinearNotify` (a cada 5 min) e `LinearNotifyTray` (no logon) |
 
 ## Solução de problemas
 
@@ -101,12 +123,18 @@ O intervalo de 5 min e o fuso estão como constantes no topo de `linear-notify` 
 - **`linear-notify status` mostra erro:** rode `linear-notify run --force --dry` para ver a mensagem. 401 = chave inválida/expirada; gere outra e regrave o `env`.
 - **Nada chega fora do horário:** é esperado. O que chegar à noite/fim de semana é avisado na primeira checagem do próximo dia útil dentro da janela.
 - **Tarefa "NÃO INSTALADA":** rode `linear-notify install`.
+- **Ícone não aparece:** procure no "^" da bandeja; veja `%LOCALAPPDATA%\linear-notify\tray.log`; `linear-notify status` mostra se a tarefa `LinearNotifyTray` está `Running`.
+- **Ícone âmbar com "sem resposta do WSL":** a distro não respondeu em 20 s; abra o WSL e confira `linear-notify status`.
+- **Caminho com espaço:** o `wsl.exe` não trata aspas em `-d`/`-e`; mantenha o repositório em um caminho sem espaços.
 - **Aviso de falha:** após 3 falhas seguidas (ex.: chave revogada) você recebe um toast de alerta.
 
 ## Desenvolvimento
 
 ```bash
 python3 -m unittest discover -s tests -v
+
+# ícone da bandeja, sem interface: consulta o status e liga/desliga temporariamente
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%LOCALAPPDATA%\linear-notify\tray.ps1" -Distro <distro> -Exe <caminho>/linear-notify -SelfTest
 ```
 
 Veja `AGENTS.md` para convenções e armadilhas.
@@ -116,7 +144,7 @@ Veja `AGENTS.md` para convenções e armadilhas.
 ```bash
 linear-notify uninstall
 rm -rf ~/.config/linear-notify ~/.local/bin/linear-notify
-# e apague %LOCALAPPDATA%\linear-notify no Windows
+# (o uninstall já remove as duas tarefas e fecha o ícone) e apague %LOCALAPPDATA%\linear-notify no Windows
 ```
 
 ## Licença

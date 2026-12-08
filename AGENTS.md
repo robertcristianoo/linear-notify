@@ -4,7 +4,7 @@ Guia para agentes de código (Claude Code, Codex, etc.) trabalhando neste reposi
 
 ## O que é
 
-`linear-notify` é um único script Python (`./linear-notify`, sem extensão, sem dependências externas, Python 3.9+) que roda no **WSL2**, consulta a API GraphQL do Linear e dispara **toasts do Windows** via `powershell.exe`. É agendado pelo Agendador de Tarefas do Windows. Leia o `README.md` para uso e instalação.
+`linear-notify` é um único script Python (`./linear-notify`, sem extensão, sem dependências externas, Python 3.9+) que roda no **WSL2**, consulta a API GraphQL do Linear e dispara **toasts do Windows** via `powershell.exe`. É agendado pelo Agendador de Tarefas do Windows. Um ícone de bandeja (`windows/tray.ps1`, WinForms `NotifyIcon`) permite ligar/desligar pelo botão direito. Leia o `README.md` para uso e instalação.
 
 ## Regras
 
@@ -23,7 +23,10 @@ Guia para agentes de código (Claude Code, Codex, etc.) trabalhando neste reposi
 | `fetch_unread` | query `notifications(first: 50)`; descarta lidas, arquivadas e snoozed |
 | `national_holidays`, `easter`, `is_off_day` | feriados nacionais calculados offline |
 | `send_toast` + `TOAST_PS1` | payload JSON em base64 → `toast.ps1` (gerado em `%LOCALAPPDATA%\linear-notify\`) → WinRT toast |
-| `cmd_install` | gera `run.vbs` (execução sem janela) e registra a tarefa `LinearNotify` |
+| `cmd_install` | gera `run.vbs` (execução sem janela), registra `LinearNotify` e chama `install_tray` |
+| `install_tray` / `ensure_tray_script` | copia `windows/tray.ps1` (com BOM) para `%LOCALAPPDATA%`, gera `tray.vbs`, registra `LinearNotifyTray` (no logon) e inicia |
+| `cmd_status --json` | saída estável para o tray (`enabled, until, last_run, last_error, failures, today_off, in_window, start, end`); não chama o Windows |
+| `windows/tray.ps1` | ícone + menu; **sem estado próprio**, só chama `wsl.exe -e <exe> on/off/status --json/test` |
 | `load_state` / `save_state` | `~/.config/linear-notify/state.json`, escrita atômica |
 
 ## Fatos sobre a API do Linear (verificados)
@@ -42,6 +45,12 @@ Guia para agentes de código (Claude Code, Codex, etc.) trabalhando neste reposi
 - Atributos do XML do toast devem ser escapados (`[Security.SecurityElement]::Escape`).
 - Janela horária é inclusiva (`start <= agora <= end`) e usa `America/Sao_Paulo`, não o fuso do WSL.
 - Carnaval/Corpus Christi são ponto facultativo e ficam de fora de propósito (`extra_off_days` cobre).
+- `wsl.exe` **não remove aspas** de `-d`/`-e` (`-d "distro"` dá `WSL_E_DISTRO_NOT_FOUND`): `Invoke-Ln` passa tudo sem aspas, então distro/caminho/args não podem ter espaços.
+- Ao matar o tray por `Get-CimInstance Win32_Process ... CommandLine -like '*tray.ps1*'`, exclua `$PID`: a própria linha de comando do `powershell.exe` do `install` contém esse texto e ele se mataria.
+- `tray.vbs` usa `bWaitOnReturn=True` de propósito: a tarefa `LinearNotifyTray` fica `Running` enquanto o ícone existe, e `IgnoreNew` impede duplicata. `ExecutionTimeLimit` = `[TimeSpan]::Zero` (senão o Windows mata em 72 h). O tray também usa um Mutex `Local\LinearNotifyTray`.
+- Em handlers de eventos do WinForms use `$script:` nas variáveis e envolva em `Invoke-Safe` (exceção não tratada derruba o ícone); erros vão para `tray.log`.
+- `NotifyIcon.Text` aceita no máximo 63 caracteres.
+- Strings com acento em `tray.ps1` dependem do BOM que o `install` adiciona; não rode a cópia do repo sem BOM esperando acentos corretos no console.
 - A distro e o caminho do script entram no `run.vbs` no `install`; se mover o repo, rode `linear-notify install` de novo.
 
 ## Como testar
@@ -50,6 +59,10 @@ Guia para agentes de código (Claude Code, Codex, etc.) trabalhando neste reposi
 python3 -m unittest discover -s tests -v   # lógica pura: feriados, janela, parsing
 linear-notify run --force --dry            # consulta real, sem notificar nem gravar
 linear-notify test                         # toast real no Windows
+# tray sem interface (alterna off/on temporariamente; o `on` reinicia a linha de base):
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%LOCALAPPDATA%\linear-notify\tray.ps1" -Distro <distro> -Exe <exe> -SelfTest
 ```
+
+O ícone em si (cores, menu, calendário) só se valida olhando a bandeja; peça ao usuário para confirmar.
 
 Mudou algo no fluxo de `run`? Teste também `off`, `off --until <amanhã>` e `on` com `status` entre cada um.

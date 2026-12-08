@@ -4,11 +4,11 @@
 Uso:
   linear-notify on                      ativa
   linear-notify off [--until AAAA-MM-DD] desativa (volta sozinho na data, se informada)
-  linear-notify status                  mostra estado
+  linear-notify status [--json]         mostra estado
   linear-notify test                    dispara um toast de teste
   linear-notify run [--force] [--dry]   uma checagem (usada pelo agendador)
-  linear-notify install                 instala toast.ps1/run.vbs e registra a tarefa no Windows
-  linear-notify uninstall               remove a tarefa agendada
+  linear-notify install [--no-tray]     instala scripts no Windows, registra a tarefa e o ícone da bandeja
+  linear-notify uninstall               remove a tarefa agendada e o ícone da bandeja
 
 Config opcional: ~/.config/linear-notify/config.json
   {"start": "09:00", "end": "17:30", "extra_off_days": ["2026-12-24"],
@@ -30,6 +30,7 @@ STATE_FILE = os.path.join(APP_DIR, "state.json")
 CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 TZ = ZoneInfo("America/Sao_Paulo")
 TASK_NAME = "LinearNotify"
+TRAY_TASK_NAME = "LinearNotifyTray"
 INTERVAL_MIN = 5
 FAIL_ALERT_AFTER = 3
 
@@ -323,8 +324,18 @@ def cmd_off(args):
     print("linear-notify: INATIVO" + (f" (volta em {args.until})" if args.until else " (até `linear-notify on`)"))
 
 
-def cmd_status(_):
+def cmd_status(args):
     s, cfg, t = load_state(), load_config(), now()
+    if args.json:
+        # usado pelo ícone da bandeja (tray.ps1); não chama o Windows, é rápido
+        print(json.dumps({
+            "enabled": s["enabled"], "until": s["until"], "last_run": s["last_run"],
+            "last_error": s["last_error"], "failures": s["failures"],
+            "today_off": is_off_day(t.date(), cfg),
+            "in_window": parse_hm(cfg["start"]) <= t.time() <= parse_hm(cfg["end"]),
+            "start": cfg["start"], "end": cfg["end"],
+        }))
+        return
     if s["enabled"]:
         print("estado: ATIVO")
     else:
@@ -334,10 +345,11 @@ def cmd_status(_):
     print(f"última checagem: {s['last_run'] or '—'}")
     if s["last_error"]:
         print(f"último erro: {s['last_error']} (falhas seguidas: {s['failures']})")
-    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
-                        f"(Get-ScheduledTask -TaskName {TASK_NAME} -ErrorAction SilentlyContinue).State"],
-                       capture_output=True, text=True, cwd="/mnt/c")
-    print("tarefa no Windows:", r.stdout.strip() or "NÃO INSTALADA (rode `linear-notify install`)")
+    for label, task in (("tarefa no Windows", TASK_NAME), ("ícone da bandeja", TRAY_TASK_NAME)):
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                            f"(Get-ScheduledTask -TaskName {task} -ErrorAction SilentlyContinue).State"],
+                           capture_output=True, text=True, cwd="/mnt/c")
+        print(f"{label}:", r.stdout.strip() or "NÃO INSTALADA (rode `linear-notify install`)")
 
 
 def cmd_test(_):
@@ -346,7 +358,42 @@ def cmd_test(_):
     print("toast enviado")
 
 
-def cmd_install(_):
+def ensure_tray_script(win_dir, wsl_dir):
+    """Copia windows/tray.ps1 do repositório para o Windows (com BOM UTF-8)."""
+    src = os.path.join(os.path.dirname(os.path.realpath(__file__)), "windows", "tray.ps1")
+    with open(src, encoding="utf-8-sig") as f:
+        text = f.read()
+    with open(wsl_dir + "/tray.ps1", "wb") as f:
+        f.write(("﻿" + text).encode("utf-8"))
+    return win_dir + "\\tray.ps1"
+
+
+def install_tray(win_dir, wsl_dir, distro, exe):
+    tray_ps1 = ensure_tray_script(win_dir, wsl_dir)
+    cmdline = (f'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{tray_ps1}"" '
+               f'-Distro ""{distro}"" -Exe ""{exe}""')
+    # bWaitOnReturn=True: a tarefa fica "Running" enquanto o ícone existe (e encerrá-la fecha o ícone)
+    vbs = f'CreateObject("WScript.Shell").Run "{cmdline}", 0, True\r\n'
+    with open(wsl_dir + "/tray.vbs", "w", newline="") as f:
+        f.write(vbs)
+    ps = f"""
+Stop-ScheduledTask -TaskName {TRAY_TASK_NAME} -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*linear-notify\\tray.ps1*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
+$a = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '"{win_dir}\\tray.vbs"'
+$t = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\\$env:USERNAME"
+$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName {TRAY_TASK_NAME} -Action $a -Trigger $t -Settings $s -Force | Out-Null
+Start-ScheduledTask -TaskName {TRAY_TASK_NAME}
+"""
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                       cwd="/mnt/c")
+    if r.returncode != 0:
+        print("aviso: falha ao registrar o ícone da bandeja:", (r.stderr or r.stdout).strip()[:300])
+    else:
+        print(f"ícone da bandeja registrado (tarefa {TRAY_TASK_NAME}, inicia no logon do Windows)")
+
+
+def cmd_install(args):
     win_dir = ensure_toast_script().rsplit("\\", 1)[0]
     distro = os.environ.get("WSL_DISTRO_NAME", "")
     exe = os.path.realpath(__file__)
@@ -368,13 +415,19 @@ Register-ScheduledTask -TaskName {TASK_NAME} -Action $a -Trigger $t -Settings $s
     s["rebaseline"] = True
     save_state(s)
     print(f"tarefa {TASK_NAME} registrada (a cada {INTERVAL_MIN} min; o script decide horário/feriado)")
+    if not args.no_tray:
+        install_tray(win_dir, wsl_base + "/linear-notify", distro, exe)
 
 
 def cmd_uninstall(_):
-    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
-                        f"Unregister-ScheduledTask -TaskName {TASK_NAME} -Confirm:$false"],
+    ps = f"""
+Stop-ScheduledTask -TaskName {TRAY_TASK_NAME} -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*linear-notify\\tray.ps1*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}
+foreach ($n in '{TASK_NAME}', '{TRAY_TASK_NAME}') {{ Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }}
+"""
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps],
                        capture_output=True, text=True, cwd="/mnt/c")
-    print(r.stderr.strip() or "tarefa removida")
+    print(r.stderr.strip() or "tarefas e ícone da bandeja removidos")
 
 
 def main():
@@ -385,13 +438,17 @@ def main():
     o = sub.add_parser("off")
     o.add_argument("--until", metavar="AAAA-MM-DD")
     o.set_defaults(fn=cmd_off)
-    sub.add_parser("status").set_defaults(fn=cmd_status)
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true", help="saída para máquina (usada pelo ícone da bandeja)")
+    st.set_defaults(fn=cmd_status)
     sub.add_parser("test").set_defaults(fn=cmd_test)
     r = sub.add_parser("run")
     r.add_argument("--force", action="store_true", help="ignora horário/feriado/estado")
     r.add_argument("--dry", action="store_true", help="não notifica nem grava; só imprime")
     r.set_defaults(fn=cmd_run)
-    sub.add_parser("install").set_defaults(fn=cmd_install)
+    i = sub.add_parser("install")
+    i.add_argument("--no-tray", action="store_true", help="não instala o ícone da bandeja")
+    i.set_defaults(fn=cmd_install)
     sub.add_parser("uninstall").set_defaults(fn=cmd_uninstall)
     args = p.parse_args()
     args.fn(args)
