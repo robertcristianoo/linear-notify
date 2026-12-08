@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""linear-notify: avisa no Windows (toast + som) sobre inbox/reviews novos do Linear.
+
+Uso:
+  linear-notify on                      ativa
+  linear-notify off [--until AAAA-MM-DD] desativa (volta sozinho na data, se informada)
+  linear-notify status                  mostra estado
+  linear-notify test                    dispara um toast de teste
+  linear-notify run [--force] [--dry]   uma checagem (usada pelo agendador)
+  linear-notify install                 instala toast.ps1/run.vbs e registra a tarefa no Windows
+  linear-notify uninstall               remove a tarefa agendada
+
+Config opcional: ~/.config/linear-notify/config.json
+  {"start": "09:00", "end": "17:30", "extra_off_days": ["2026-12-24"],
+   "sound": "ms-winsoundevent:Notification.Reminder", "max_individual_toasts": 3}
+"""
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from zoneinfo import ZoneInfo
+
+APP_DIR = os.path.expanduser("~/.config/linear-notify")
+ENV_FILE = os.path.join(APP_DIR, "env")
+STATE_FILE = os.path.join(APP_DIR, "state.json")
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+TZ = ZoneInfo("America/Sao_Paulo")
+TASK_NAME = "LinearNotify"
+INTERVAL_MIN = 5
+FAIL_ALERT_AFTER = 3
+
+DEFAULTS = {
+    "start": "09:00",
+    "end": "17:30",
+    "extra_off_days": [],
+    "sound": "ms-winsoundevent:Notification.Reminder",
+    "max_individual_toasts": 3,
+}
+
+TOAST_PS1 = r"""param([string]$Payload)
+$ErrorActionPreference = 'Stop'
+$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Payload)) | ConvertFrom-Json
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+function E($s) { [Security.SecurityElement]::Escape([string]$s) }
+$launch = ''
+$actions = "<action content='Dispensar' arguments='dismiss' activationType='system'/>"
+if ($p.url) {
+  $u = E $p.url
+  $launch = " activationType='protocol' launch='$u'"
+  $actions = "<action content='Abrir' arguments='$u' activationType='protocol'/>" + $actions
+}
+$xml = "<toast scenario='reminder'$launch><visual><binding template='ToastGeneric'><text>$(E $p.title)</text><text>$(E $p.body)</text></binding></visual><actions>$actions</actions><audio src='$(E $p.sound)'/></toast>"
+$doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+$doc.LoadXml($xml)
+$toast = New-Object Windows.UI.Notifications.ToastNotification $doc
+$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+"""
+
+
+# ---------- util ----------
+def now():
+    return dt.datetime.now(TZ)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save_state(state):
+    os.makedirs(APP_DIR, mode=0o700, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def load_state():
+    s = load_json(STATE_FILE, {})
+    s.setdefault("enabled", True)
+    s.setdefault("until", None)
+    s.setdefault("seen", [])
+    s.setdefault("rebaseline", True)
+    s.setdefault("failures", 0)
+    s.setdefault("fail_alerted", False)
+    s.setdefault("last_run", None)
+    s.setdefault("last_error", None)
+    return s
+
+
+def load_config():
+    c = dict(DEFAULTS)
+    c.update(load_json(CONFIG_FILE, {}))
+    return c
+
+
+def parse_hm(s):
+    h, m = s.split(":")
+    return dt.time(int(h), int(m))
+
+
+# ---------- feriados nacionais ----------
+def easter(year):
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return dt.date(year, month, day + 1)
+
+
+def national_holidays(year):
+    fixed = [(1, 1), (4, 21), (5, 1), (9, 7), (10, 12), (11, 2), (11, 15), (11, 20), (12, 25)]
+    days = {dt.date(year, m, d) for m, d in fixed}
+    days.add(easter(year) - dt.timedelta(days=2))  # Sexta-feira Santa
+    return days
+
+
+def is_off_day(d, cfg):
+    if d.weekday() >= 5:
+        return "fim de semana"
+    if d in national_holidays(d.year):
+        return "feriado nacional"
+    if d.isoformat() in cfg["extra_off_days"]:
+        return "dia off (config)"
+    return None
+
+
+# ---------- Windows ----------
+def win_local_appdata():
+    out = subprocess.run(["cmd.exe", "/c", "echo %LOCALAPPDATA%"], capture_output=True, text=True,
+                         cwd="/mnt/c").stdout.strip()
+    wsl = subprocess.run(["wslpath", "-u", out], capture_output=True, text=True).stdout.strip()
+    return out, wsl
+
+
+def toast_script_path():
+    win, wsl = win_local_appdata()
+    return win + r"\linear-notify\toast.ps1", wsl + "/linear-notify/toast.ps1"
+
+
+def ensure_toast_script():
+    win, wsl = toast_script_path()
+    os.makedirs(os.path.dirname(wsl), exist_ok=True)
+    # BOM para o PowerShell 5.1 ler UTF-8 corretamente
+    data = ("﻿" + TOAST_PS1).encode("utf-8")
+    try:
+        with open(wsl, "rb") as f:
+            if f.read() == data:
+                return win
+    except FileNotFoundError:
+        pass
+    with open(wsl, "wb") as f:
+        f.write(data)
+    return win
+
+
+def send_toast(title, body, url="", sound=None):
+    cfg = load_config()
+    win = ensure_toast_script()
+    payload = json.dumps({"title": title, "body": body, "url": url,
+                          "sound": sound or cfg["sound"]})
+    b64 = base64.b64encode(payload.encode("utf-8")).decode()
+    r = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", win, "-Payload", b64],
+        capture_output=True, text=True, cwd="/mnt/c", timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError("toast falhou: " + (r.stderr or r.stdout).strip()[:300])
+
+
+# ---------- Linear ----------
+QUERY = """{ notifications(first: 50) { nodes {
+  id type createdAt readAt archivedAt snoozedUntilAt title subtitle url inboxUrl
+  actor { displayName } } } }"""
+
+
+def api_key():
+    for line in open(ENV_FILE):
+        if line.startswith("LINEAR_API_KEY="):
+            return line.split("=", 1)[1].strip()
+    raise RuntimeError(f"LINEAR_API_KEY ausente em {ENV_FILE}")
+
+
+def fetch_unread():
+    req = urllib.request.Request(
+        "https://api.linear.app/graphql",
+        data=json.dumps({"query": QUERY}).encode(),
+        headers={"Authorization": api_key(), "Content-Type": "application/json",
+                 "User-Agent": "linear-notify/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.load(r)
+    if data.get("errors"):
+        raise RuntimeError(str(data["errors"])[:300])
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    out = []
+    for n in data["data"]["notifications"]["nodes"]:
+        if n["readAt"] or n["archivedAt"]:
+            continue
+        if n["snoozedUntilAt"] and dt.datetime.fromisoformat(n["snoozedUntilAt"].replace("Z", "+00:00")) > now_utc:
+            continue
+        out.append(n)
+    out.sort(key=lambda n: n["createdAt"])
+    return out
+
+
+def is_review(n):
+    return n["type"].startswith("pullRequest") or "/review/" in (n.get("url") or "")
+
+
+def describe(n):
+    icon = "🔍 Review" if is_review(n) else "📥 Inbox"
+    title = f"{icon}: {n['title'] or n['type']}"
+    body = n["subtitle"] or n["type"]
+    return title, body, n.get("url") or n.get("inboxUrl") or ""
+
+
+def summary(items):
+    reviews = sum(1 for n in items if is_review(n))
+    inbox = len(items) - reviews
+    parts = []
+    if reviews:
+        parts.append(f"{reviews} review(s)")
+    if inbox:
+        parts.append(f"{inbox} no inbox")
+    return ", ".join(parts)
+
+
+# ---------- comandos ----------
+def cmd_run(args):
+    cfg = load_config()
+    state = load_state()
+    t = now()
+
+    if not state["enabled"]:
+        until = state["until"]
+        if until and t.date() >= dt.date.fromisoformat(until):
+            state.update(enabled=True, until=None, rebaseline=True)
+            save_state(state)
+        elif not args.force:
+            return
+    if not args.force:
+        if is_off_day(t.date(), cfg):
+            return
+        if not (parse_hm(cfg["start"]) <= t.time() <= parse_hm(cfg["end"])):
+            return
+
+    try:
+        unread = fetch_unread()
+    except Exception as e:  # noqa: BLE001
+        state["failures"] += 1
+        state["last_error"] = f"{t.isoformat(timespec='seconds')} {e}"
+        if state["failures"] >= FAIL_ALERT_AFTER and not state["fail_alerted"] and not args.dry:
+            try:
+                send_toast("⚠️ linear-notify com erro", str(e)[:200])
+                state["fail_alerted"] = True
+            except Exception:  # noqa: BLE001
+                pass
+        save_state(state)
+        print("erro:", e, file=sys.stderr)
+        sys.exit(1)
+
+    state.update(failures=0, fail_alerted=False, last_error=None, last_run=t.isoformat(timespec="seconds"))
+    seen = set(state["seen"])
+
+    if args.dry:
+        new = unread if state["rebaseline"] else [n for n in unread if n["id"] not in seen]
+        for n in new:
+            print("NOVO:", *describe(n))
+        print(f"{len(new)} novo(s), {len(unread)} não lido(s) (rebaseline={state['rebaseline']}); nada gravado")
+        return
+
+    if state["rebaseline"]:
+        if unread and not args.dry:
+            send_toast("📬 Linear: pendências", summary(unread) + " não lidas", "https://linear.app/inbox")
+        seen |= {n["id"] for n in unread}
+        state["rebaseline"] = False
+    else:
+        new = [n for n in unread if n["id"] not in seen]
+        if args.dry:
+            for n in new:
+                print("NOVO:", *describe(n))
+            print(f"{len(new)} novo(s), {len(unread)} não lido(s)")
+            return
+        if new:
+            if len(new) > cfg["max_individual_toasts"]:
+                send_toast(f"📬 Linear: {len(new)} novidades", summary(new), "https://linear.app/inbox")
+            else:
+                for n in new:
+                    send_toast(*describe(n))
+            seen |= {n["id"] for n in new}
+
+    state["seen"] = list(seen)[-1000:]
+    save_state(state)
+
+
+def cmd_on(_):
+    s = load_state()
+    s.update(enabled=True, until=None, rebaseline=True)
+    save_state(s)
+    print("linear-notify: ATIVO")
+
+
+def cmd_off(args):
+    s = load_state()
+    if args.until:
+        dt.date.fromisoformat(args.until)  # valida
+    s.update(enabled=False, until=args.until)
+    save_state(s)
+    print("linear-notify: INATIVO" + (f" (volta em {args.until})" if args.until else " (até `linear-notify on`)"))
+
+
+def cmd_status(_):
+    s, cfg, t = load_state(), load_config(), now()
+    if s["enabled"]:
+        print("estado: ATIVO")
+    else:
+        print("estado: INATIVO" + (f" (volta em {s['until']})" if s["until"] else " (até `on`)"))
+    why = is_off_day(t.date(), cfg)
+    print(f"hoje: {why or 'dia útil'} | janela {cfg['start']}–{cfg['end']} (Brasília)")
+    print(f"última checagem: {s['last_run'] or '—'}")
+    if s["last_error"]:
+        print(f"último erro: {s['last_error']} (falhas seguidas: {s['failures']})")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                        f"(Get-ScheduledTask -TaskName {TASK_NAME} -ErrorAction SilentlyContinue).State"],
+                       capture_output=True, text=True, cwd="/mnt/c")
+    print("tarefa no Windows:", r.stdout.strip() or "NÃO INSTALADA (rode `linear-notify install`)")
+
+
+def cmd_test(_):
+    send_toast("🔍 Review: teste do linear-notify", "Se você ouviu o som e viu este toast, está funcionando.",
+               "https://linear.app/inbox")
+    print("toast enviado")
+
+
+def cmd_install(_):
+    win_dir = ensure_toast_script().rsplit("\\", 1)[0]
+    distro = os.environ.get("WSL_DISTRO_NAME", "")
+    exe = os.path.realpath(__file__)
+    vbs = (f'CreateObject("WScript.Shell").Run "wsl.exe -d {distro} -e {exe} run", 0, False\r\n')
+    _, wsl_base = win_local_appdata()
+    with open(wsl_base + "/linear-notify/run.vbs", "w", newline="") as f:
+        f.write(vbs)
+    ps = f"""
+$a = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '"{win_dir}\\run.vbs"'
+$t = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes {INTERVAL_MIN})
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+Register-ScheduledTask -TaskName {TASK_NAME} -Action $a -Trigger $t -Settings $s -Force | Out-Null
+(Get-ScheduledTask -TaskName {TASK_NAME}).State
+"""
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                       cwd="/mnt/c")
+    print(r.stdout.strip() or r.stderr.strip())
+    s = load_state()
+    s["rebaseline"] = True
+    save_state(s)
+    print(f"tarefa {TASK_NAME} registrada (a cada {INTERVAL_MIN} min; o script decide horário/feriado)")
+
+
+def cmd_uninstall(_):
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                        f"Unregister-ScheduledTask -TaskName {TASK_NAME} -Confirm:$false"],
+                       capture_output=True, text=True, cwd="/mnt/c")
+    print(r.stderr.strip() or "tarefa removida")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="linear-notify", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("on").set_defaults(fn=cmd_on)
+    o = sub.add_parser("off")
+    o.add_argument("--until", metavar="AAAA-MM-DD")
+    o.set_defaults(fn=cmd_off)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    sub.add_parser("test").set_defaults(fn=cmd_test)
+    r = sub.add_parser("run")
+    r.add_argument("--force", action="store_true", help="ignora horário/feriado/estado")
+    r.add_argument("--dry", action="store_true", help="não notifica nem grava; só imprime")
+    r.set_defaults(fn=cmd_run)
+    sub.add_parser("install").set_defaults(fn=cmd_install)
+    sub.add_parser("uninstall").set_defaults(fn=cmd_uninstall)
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

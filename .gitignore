@@ -1,0 +1,7 @@
+# segredos e estado local (normalmente ficam em ~/.config/linear-notify, fora do repo)
+env
+.env
+state.json
+config.json
+__pycache__/
+*.pyc
